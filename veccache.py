@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import sqlite3
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -35,7 +37,10 @@ def content_hash(text: str) -> str:
 
 
 def parse_vector(raw: str) -> tuple[float, ...]:
-    values = json.loads(raw)
+    try:
+        values = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError('vector must be valid JSON') from exc
     if not isinstance(values, list) or not values:
         raise ValueError('vector must be a non-empty JSON array')
     parsed: list[float] = []
@@ -69,7 +74,11 @@ def init_db(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
-def put_vector(connection: sqlite3.Connection, text: str, vector: Sequence[float]) -> CacheEntry:
+def put_vector(
+    connection: sqlite3.Connection,
+    text: str,
+    vector: Sequence[float],
+) -> CacheEntry:
     if not text.strip():
         raise ValueError('text must not be blank')
     if not vector:
@@ -139,3 +148,70 @@ def entry_to_json(entry: CacheEntry) -> str:
         'created_at': entry.created_at,
     }
     return json.dumps(payload, ensure_ascii=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog='veccache', description='Cache text-to-vector responses in SQLite.')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+
+    get_parser = subparsers.add_parser('get', help='fetch a cached vector')
+    get_parser.add_argument('text')
+    get_parser.add_argument('--db', default=str(DEFAULT_DB))
+
+    put_parser = subparsers.add_parser('put', help='store a vector for text')
+    put_parser.add_argument('text')
+    put_parser.add_argument('--vector', required=True)
+    put_parser.add_argument('--db', default=str(DEFAULT_DB))
+
+    stats_parser = subparsers.add_parser('stats', help='show cache size')
+    stats_parser.add_argument('--db', default=str(DEFAULT_DB))
+
+    list_parser = subparsers.add_parser('list', help='list cached entries')
+    list_parser.add_argument('--db', default=str(DEFAULT_DB))
+
+    return parser
+
+
+def run(args: argparse.Namespace) -> int:
+    connection = connect(args.db)
+    try:
+        init_db(connection)
+        if args.command == 'put':
+            entry = put_vector(connection, args.text, parse_vector(args.vector))
+            print(entry.text_hash)
+            return 0
+        if args.command == 'get':
+            entry = get_vector(connection, args.text)
+            if entry is None:
+                print('cache miss', file=sys.stderr)
+                return 1
+            print(entry_to_json(entry))
+            return 0
+        if args.command == 'stats':
+            stats = get_stats(connection)
+            print(json.dumps({'entries': stats.entries, 'bytes_used': stats.bytes_used}))
+            return 0
+        if args.command == 'list':
+            for entry in iter_entries(connection):
+                print(entry_to_json(entry))
+            return 0
+    finally:
+        connection.close()
+    return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return run(args)
+    except ValueError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+    except sqlite3.Error as exc:
+        print(f'database error: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
