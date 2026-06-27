@@ -1,5 +1,8 @@
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import veccache
@@ -68,6 +71,39 @@ class CacheRoundTripTests(unittest.TestCase):
         entries = list(veccache.iter_entries(self.conn))
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].text, 'a')
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tempdir.name) / 'cache.db'
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def test_put_then_get_prints_json(self):
+        with redirect_stdout(io.StringIO()) as out:
+            code = veccache.main(['put', 'hello', '--vector', '[1,2]', '--db', str(self.db_path)])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.getvalue().strip())
+        with redirect_stdout(io.StringIO()) as out:
+            code = veccache.main(['get', 'hello', '--db', str(self.db_path)])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload['vector'], [1.0, 2.0])
+        self.assertEqual(payload['dimensions'], 2)
+
+    def test_get_miss_returns_one(self):
+        with redirect_stderr(io.StringIO()) as err:
+            code = veccache.main(['get', 'missing', '--db', str(self.db_path)])
+        self.assertEqual(code, 1)
+        self.assertIn('cache miss', err.getvalue())
+
+    def test_bad_vector_returns_two(self):
+        with redirect_stderr(io.StringIO()) as err:
+            code = veccache.main(['put', 'hello', '--vector', 'nope', '--db', str(self.db_path)])
+        self.assertEqual(code, 2)
+        self.assertIn('vector must be valid JSON', err.getvalue())
 
 
 if __name__ == '__main__':
